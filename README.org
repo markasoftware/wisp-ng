@@ -1,0 +1,292 @@
+* DRAFT
+
+  There are known issues/inconsistencies in this document. Do not use this specification to write
+  wisp-ng implementations that you expect to be compatible with clients and servers of the
+  eventually finished protocol.
+
+* Wisp-ng
+
+  Wisp-ng is a protocol for multiplexing TCP connections and UDP packets over Websocket. It's
+  designed to be a successor to [[https://github.com/MercuryWorkshop/wisp-protocol][Wisp v1]]. A
+  category of new Webassembly projects are starting to use Wisp, such as
+  [[https://unkernel.dev][Unkernel]]. I hope that Wisp-ng can supplant the flawed Wisp v1 protocol
+  in this wave of new projects.
+
+  No LLM-generated content is allowed in this document, because LLMs suck at prose and because the
+  information density of this document roughly matches the level of detail that a human should have
+  about the protocol. Of course implementations of Wisp-ng can/should be LLM assisted.
+
+** Background: What's wrong with Wisp v1 and v2?
+
+   Wisp v1 is simple, but has a few flaws. Roughly in order of decreasing importance:
+
+   + Flow control: Wisp v1 and v2 indicate flow control by sending ~CONTINUE~ messages from the
+     server to the client. The ~CONTINUE~ message type has a single field, "Buffer Remaining", a
+     ~uint32_t~ of "The number of packets that the server can buffer for the current stream".
+
+     The ~CONTINUE~ method of flow control is problematic on at least three counts:
+
+     - There is no flow control/backpressure in the server-to-client direction whatsoever.
+       ~CONTINUE~ is defined by the Wisp spec as only controlling flow of client-to-server data. In
+       other words, if the server sends data to the client faster than the client application reads
+       the data, there's no way for the server to know it should slow down.
+
+       This is extremely problematic, especially because in many/most Wisp use cases, there is more
+       server-to-client traffic than client-to-server traffic! Wisp-based "web proxies" send little
+       HTTP requests to the server, then download multiple megabytes of pages and assets or even
+       videos back to the client. Newer users like unkernel use Wisp to download real large files
+       like Debian packages.
+
+       When a stream is sending more data to the client than the client application is reading, most
+       Wisp protocol implementations put the extra data into an unbounded buffer until the client
+       application decides to read the data. This can lead to high memory usage or out-of-memory
+       errors. For example:
+       - [[https://docs.rs/wisp-mux/latest/wisp_mux/][wisp-mux]], the main Wisp client
+         implementation in Rust, used by [[https://cocngk.github.io/epoxy-tls/][epoxy]],
+         [[https://github.com/MercuryWorkshop/wisp2socks][wisp2socks]], and others, has unbounded
+         buffering and the client will OOM if the server consistently sends faster than the client
+         application reads.
+       - [[https://github.com/Night-N3twork/Nova][Nova]], an alternative Wisp client implementation
+         in Rust, has an unbounded buffer just like wisp-mux.
+       - [[https://github.com/Night-N3twork/Moonbeam][Moonbeam]], a Wisp client in TypeScript, also
+         has unbounded buffering.
+       - [[https://github.com/wasmerio/wasmer-sdk][Wasmer SDK]] uses wisp-js with buffers up to
+         16MiB per stream, and kills the entire Wisp connection if any stream buffers more than
+         16MiB.
+       - [[https://github.com/heyputer/firefox-wasm]["Firefox WASM"]] uses wisp-js with unbounded buffering.
+       - [[https://github.com/ading2210/libcurl.js][libcurl.js]] uses wisp-js with unbounded buffering.
+       - [[https://github.com/pithings/unkernel][unkernel]] uses a custom Wisp implementation with
+         unbounded buffering.
+
+       The only library I found that seems to handle server-to-client backpressure in a reasonable
+       way is Pixie, but the official Github repo for it was deleted? Anyway, what Pixie does/did is
+       maintain a queueing limit per stream, and if that limit is exceeded on any stream, Pixie
+       backpressures the entire server-to-client direction of the websocket connection at the TCP
+       level. This works to avoid DoS/OOM, but at the cost of blocking all streams, not just the one
+       experiencing backpressure.
+     - It's impossible for the client to know exactly how many of their sent packets the server saw
+       before sending ~CONTINUE~, so the client can never know /exactly/ how much space is in your
+       server's buffer. The only reasonable thing the client can do is assume that all the packets
+       it sent before receiving the ~CONTINUE~ were in fact seen by the server before they sent
+       ~CONTINUE N~, and therefore the client can send ~N~ additional packets. Sometimes that
+       assumption is be wrong, and some of the packets the client sent before the ~CONTINUE N~ were
+       not seen by the server yet, and by the time the client received ~CONTINUE N~, those sent
+       packets already used up some of the ~N~ packets of space in the server's buffer. In other
+       words, by the time the client receives the ~CONTINUE N~ message, there may be fewer than ~N~
+       slots left in the server's buffer!
+
+       For this reason, the only way to safely implement a Wisp server is to actually allow an
+       unbounded number of packets to be received on each stream, beyond whatever "limit" you've
+       advertised via ~CONTINUE~. You still probably want to put on some kind of limit on the buffer
+       size to prevent trivial DoS attacks, so therefore no Wisp implementation can be both totally
+       sound and safe from DoS and the same time.
+
+     - ~CONTINUE~ measures flow control budget in packets. Packets don't have a maximum length (this
+       is all over websockets, a stream-based protocol, so you can make packets larger than MTU).
+       Therefore there's no way to predict how much memory your Wisp implementation will need per
+       stream. Just about every other flow control mechanism in the world uses byte offsets instead
+       of packet counts for this reason.
+
+     - Before the first ~CONNECT~ message on a stream is received, Wisp specifies that the client
+       can begin to send packets immediately. I.e., there is effectively no flow control in the
+       client-to-server direction until the first ~CONNECT~ message is received from the server.
+   + Lack of half-closed connections: To close a connection in Wisp, you send a ~CLOSE~ frame, which
+     closes the stream bidirectionally. TCP allows more fine-grained connection control by closing the
+     connection in one direction but not the other. This means Wisp cannot proxy
+     real TCP connections, as used by unkernel etc, completely faithfully.
+
+   The above issues are "medium severity" when Wisp is being used as originally intended, as a "web
+   proxy". The most serious issue, the lack of server-to-client flow control, is mitigated by the
+   fact that the client application in a web proxy consumes responses very quickly, so the unbounded
+   buffers never grow that large.
+
+   However, newer Wisp usecases like wisp2socks and unkernel are putting Wisp underneath arbitrary
+   Linux applications that may rely on bidirectional flow control and half-closed connections
+   working correctly, so it's more important now that we replace Wisp with something that respects
+   typical stream semantics.
+
+   Wisp-ng addresses the issues in Wisp like so:
+   + The ~CONTINUE~ message is replaced with the ~WINDOW~ message, which contains the maximum byte
+     offset from beginning of stream that can fit in the buffer.
+   + ~WINDOW~ messages are used in both directions for complete flow control.
+   + The ~HANDSHAKE~ messages establish the initial window size in each direction to be used on
+     newly opened streams, so there's no period right after a stream is opened with no flow control.
+   + Connections can be closed unidirectionally via ~CLOSE~, or torn down ungracefully by ~RESET~.
+
+   Wisp v2 has some features that are not implemented in Wisp-ng, such as support for arbitrary
+   protocol extensions, and a public-key authentication system. Wisp-ng omits these features for
+   simplicity (although it optionally supports very simple authentication).
+
+* Specification
+  A "message" is a binary WebSocket message with a maximum length of 65,536 bytes. All integers are
+  big-endian. WebSocket messages store their own length, and no message contains multiple
+  variable-length fields, so any variable-length field fills the remainder of the websocket message.
+
+  Clients must set the ~Sec-WebSocket-Protocol~ header in a way that indicates support for the
+  ~wisp-ng~ subprotocol. Servers must never start a Wisp-ng connection if the websocket connection
+  was opened without the header or the header was missing the subprotocol. If the server wishes to
+  use Wisp-ng from among the protocols specified by the client, it must set the
+  ~Sec-WebSocket-Protocol~ response header to ~wisp-ng~. None of this shall be interpreted as
+  precluding a Wisp-ng client or server from supporting other protocols.
+
+  All messages begin with a ~uint8_t~ Message Type field.
+
+  The following sections of this document specify what format the rest of the message after the type byte
+  should have, for each possible value of type byte.
+** ~0x00 HANDSHAKE~
+
+   The initial handshake consists of one message sent by client and one sent by the server, both the
+   same format:
+
+   | *Field Name*                   | *Field Type*    | *Description*                                                                           |
+   |--------------------------------+-----------------+-----------------------------------------------------------------------------------------|
+   | Magic Value                    | ~uint32_t~      | ~0x31593636~                                                                            |
+   | Maximum UDP datagram length    | ~uint16_t~      | max length of the UDP payload (not inclusive of IP or UDP header), or 0 to disable UDP. |
+   | Default window size            | ~uint64_t~      | any nonzero integer                                                                     |
+   | Maximum number of open streams | ~uint64_t~      | any nonzero integer. Client can leave ~0x00~.                                           |
+   | Auth information               | arbitrary bytes | Implementation-defined authentication info. Only can be set by client.                  |
+
+   The default window size applies in the incoming direction toward whoever sent that handshake
+   message. For example, if the server sends a default window size of 10, streams will have an
+   initial window of 10 in the client-to-server direction.
+
+   The server sends its half of the handshake immediately upon websocket open. The client waits for
+   the server handshake, ensures its values are acceptable, and then sends its own half of the
+   handshake (or an ~ERROR~ if the server's handshake is unacceptable). The client is free to
+   immediately start sending other messages after it sends its handshake.
+
+   Wisp-ng optionally supports authentication. The meaning of the authentication string is not
+   defined. It could be a static long-lived password, or a one-time-use authentication key
+   established via an out-of-band handshake, or anything else. A server that does not support
+   authentication must emit an error if the authentication information in the client handshake is
+   nonempty. If the server supports authentication, the server should send either an ~AUTHENTICATED~
+   or ~RESET~ message in response to the client handshake. The server must not process any client
+   messages other than handshake until authentication succeeds.
+** ~0x01 CONNECT~
+   | *Field Name*         | *Field Type*                      | *Description*                                         |
+   |----------------------+-----------------------------------+-------------------------------------------------------|
+   | Stream ID            | ~uint64_t~                        | Arbitrary available stream ID                         |
+   | Stream Type          | ~uint8_t~                         | ~0x00~ for UDP, ~0x01~ for TCP.                       |
+   | Destination Port     | ~uint16_t~                        |                                                       |
+   | Hostname Type        | ~uint8_t~                         | ~0x00~ for IPv4, ~0x01~ for IPv6, ~0x02~ for hostname |
+   | Destination Hostname | (byte array remainder of message) | see below                                             |
+
+   Note how we still use a stream model for UDP, else there would be no way to receive UDP packets
+   back from the server.
+
+   The "Destination Hostname" field has the following format depending on the "Hostname Type":
+   - If "Hostname Type" is ~0x00~ (IPv4): The typical 4-byte big-endian representation of an IPv4
+     address.
+   - If "Hostname Type" is ~0x01~ (IPv6): The typical 16-byte big-endian representation of an IPv6
+     address.
+   - If "Hostname Type" is ~0x02~ (hostname): An ASCII hostname (labels separated by an ASCII
+     period/full stop, no null bytes allowed, trailing period/full stop is allowed but not required,
+     internationalized names must use punycode).
+
+   Stream IDs MUST be assigned in increasing order from 0 on the first stream, and must never be
+   reused.
+** ~0x02 DATA~
+   | *Field Name* | *Field Type*                      | *Description* |
+   |--------------+-----------------------------------+---------------|
+   | Stream ID    | ~uint64_t~                        |               |
+   | Payload      | (byte array remainder of message) |               |
+
+   The payload is sent to the stream. For a TCP stream, the payload must fit within the most
+   recently advertised window. If either of these rules are violated, the other side must send an
+   ~ERROR~ message and tear down the Wisp-ng connection.
+
+   On a UDP stream, the contents of a ~DATA~ message will be sent as a single UDP datagram.
+** ~0x03 WINDOW~
+   | *Field Name* | *Field Type* | *Description*                             |
+   |--------------+--------------+-------------------------------------------|
+   | Stream ID    | ~uint64_t~   |                                           |
+   | Window       | ~uint64_t~   | Absolute byte offset from start of stream |
+
+   After receiving a ~WINDOW~ message, the other side may send ~DATA~ until the total number of
+   bytes sent in that direction on the stream is equal to the newly updated "Window" value.
+
+   ~WINDOW~ messages are not allowed on UDP streams, and must trigger an ~ERROR~ if received on one.
+   Instead, implementations can just drop excess UDP payloads they can't handle immediately.
+*** ~0x04 CLOSE~
+   | *Field Name* | *Field Type* | *Description* |
+   |--------------+--------------+--------------|
+   | Stream ID    | ~uint64_t~   |              |
+
+   Close the stream in the outgoing direction (outgoing from the POV of whoever sent the ~CLOSE~
+   message).
+
+   After receiving ~CLOSE~, implementations must continue to process the already buffered data and
+   deliver it to the application. The ~CLOSE~ message simply means there's no additional data
+   coming, not that you can discard already received data (contrast with ~RESET~).
+
+   ~CLOSE~ messages must not be sent for UDP streams, and must trigger an ~ERROR~ message if
+   received on one.
+** ~0x05 RESET~
+   | *Field Name* | *Field Type* | *Description* |
+   |--------------+--------------+---------------|
+   | Stream ID    | ~uint64_t~   |               |
+   | Reason       | ~uint8_t~    | See below     |
+
+   Reason must be one of the following values:
+   | *Value* | *Meaning*                                                          |
+   |---------+--------------------------------------------------------------------|
+   | ~0x00~  | Other/Generic                                                      |
+   | ~0x01~  | UDP graceful close                                                 |
+   | ~0x02~  | Initial server-to-destination connection refused                   |
+   | ~0x03~  | Server-to-destination connection reset after initial establishment |
+   | ~0x04~  | Stream destination intentionally blocked by the proxy              |
+   | ~0x05~  | Destination DNS resolve failure                                    |
+   | ~0x06~  | Destination IP unreachable/unroutable                              |
+   | ~0x07~  | Generic invalid destination (eg unknown reason)                    |
+
+   If a UDP stream is being closed gracefully, use ~0x01~ as the reason; there's no concept of
+   unidirectional close for UDP, so ~CLOSE~ is not used.
+
+   There are no hard requirements under what condition each reason should be used.
+
+   Messages received on a stream ID after it has been reset should be ignored. More generally,
+   ignore messages on stream IDs you do not know to be open.
+
+   Implementations are free to tear down stream state immediately and discard already buffered data
+   upon receiving a ~RESET~.
+** ~0x06 ERROR~
+   | *Field Name* | *Field Type* | *Description* |
+   |--------------+--------------+---------------|
+   | Reason       | ~uint8_t~    |               |
+
+   This indicates a fatal error that requires tearing down the entire Wisp-ng connection. Send no
+   more messages after receiving or sending an ~ERROR~. Typically used for protocol violations.
+
+   Reason must be one of the following values:
+
+   | *Value* | *Meaning*                                                                      |
+   |---------+--------------------------------------------------------------------------------|
+   | ~0x00~  | Other/Generic                                                                  |
+   | ~0x01~  | Other side sent payload beyond advertised window                               |
+   | ~0x02~  | Other side sent too large UDP message (or UDP stream opened when UDP disabled) |
+   | ~0x03~  | Client opened more streams than maximum advertised by server in handshake      |
+   | ~0x04~  | Disallowed message received for UDP stream (~WINDOW~ or ~CLOSE~)               |
+   | ~0x05~  | Wrong magic value in handshake                                                 |
+   | ~0x06~  | Invalid authentication information in handshake (eg, wrong password).          |
+   | ~0x07~  | Authentication not supported, but auth info provided in handshake.             |
+   | ~0x08~  | Handshake message invalid for other reasons                                    |
+   | ~0x09~  | Illegal WebSocket message (not binary, or above 65,536 bytes) |
+** OPTIONAL: ~0x07 AUTHENTICATED~
+   For server implementations that support authentication, they must send an otherwise empty ~0x07~
+   message after receiving a client handshake with valid authentication information. This way, the
+   client can know whether authentication succeeded or failed before sending application data.
+
+** Handshake Behavior and Backwards Compatibility
+   It's possible to write a Wisp-ng client that's backward compatible with Wisp v1 and/or Wisp v2.
+   A backwards-compatible client must wait for the server handshake before sending its own
+   handshake, and:
+   1. If the first message from the server starts with the byte sequence ~0x03 0x00 0x00 0x00 0x00~,
+      it is probably a Wisp v1 initial ~CONTINUE~ message, and the client should fall back to Wisp v1.
+   2. If the first message from the server starts with the byte sequence ~0x05 0x00 0x00 0x00 0x00~,
+      it is probably a Wisp v2 initial ~INFO~ message, and the client should fall back to Wisp v2.
+   3. Else, this is probably a Wisp-ng connection! (though you can always check for the magic value
+      to be sure)
+
+   Wisp-ng clients need not implement backwards compatibility with Wisp v1 or v2. If no backwards
+   compatibility is desired, the Wisp-ng client can send its handshake message without waiting for
+   the server's.
